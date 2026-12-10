@@ -1,20 +1,6 @@
 name: Packages
 
 on:
-  push:
-    branches:
-    - master
-    - dev
-    - 'dev/**'
-    paths:
-    - 'packages/**'
-    - 'root-packages/**'
-    - 'x11-packages/**'
-  pull_request:
-    paths:
-    - 'packages/**'
-    - 'root-packages/**'
-    - 'x11-packages/**'
   workflow_dispatch:
     inputs:
       packages:
@@ -22,6 +8,29 @@ on:
         required: true
       free-space:
         description: "Free space even if not building large package (useful when building a large number of packages)"
+        type: boolean
+        default: false
+      repository:
+        description: 'Target repository to push deb files'
+        required: true
+        default: 'Innovative-CST/logicodeumide-default-debs'
+      push_token:
+        description: 'Target repository access token'
+        required: true
+      arch:
+        description: "Target architecture to build"
+        required: true
+        type: choice
+        default: all
+        options:
+          - all
+          - aarch64
+          - arm
+          - i686
+          - x86_64
+      install:
+        description: "Enable package installation (-I)"
+        required: false
         type: boolean
         default: false
 
@@ -40,7 +49,7 @@ jobs:
     runs-on: ubuntu-26.04
     strategy:
       matrix:
-        target_arch: [aarch64, arm, i686, x86_64]
+        target_arch: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.arch != 'all' && fromJSON(format('["{0}"]', github.event.inputs.arch)) || fromJSON('["aarch64","arm","i686","x86_64"]') }}
       fail-fast: false
     steps:
     - name: Clone repository
@@ -315,7 +324,11 @@ jobs:
         echo "packages: ${packages[*]}"
 
         if [[ "${#packages[@]}" -gt 0 ]]; then
-          ./scripts/run-docker.sh -d ./build-package.sh -I -C -a "${{ matrix.target_arch }}" "${packages[@]}"
+          INSTALL_FLAG=""
+          if [[ "${{ inputs.install }}" == "true" ]]; then
+              INSTALL_FLAG="-I"
+          fi
+          ./scripts/run-docker.sh -d ./build-package.sh $INSTALL_FLAG -C -a "${{ matrix.target_arch }}" "${packages[@]}"
         fi
 
     - name: Generate build artifacts
@@ -391,39 +404,6 @@ jobs:
         TERMUX_ARCH: x86_64
       run: ./scripts/bin/test-buildorder-random
 
-  upload-test:
-    permissions:
-      contents: read
-    if: github.repository == 'termux/termux-packages' && github.ref != 'refs/heads/master'
-    needs: build
-    runs-on: ubuntu-26.04
-    steps:
-    - name: Clone repository
-      uses: actions/checkout@v7
-    - name: Get *.deb files
-      uses: actions/download-artifact@v8
-      with:
-        path: ./
-    - name: Check packages using Packages.bz2
-      run: |
-        if [ "${{ github.event_name }}" != "workflow_dispatch" ]; then
-          # GitHub sometimes add merge commits at the end
-          # To prevent user confusion, filter them with --no-merges
-          # Process tag '%ci:no-build' that may be added as line to commit message.
-          # Forces CI to cancel current build with status 'passed'
-          if grep -qiP '^\s*%ci:no-build\s*$' <(git log --format="%B" -n 1 --no-merges "HEAD"); then
-            echo "[!] Force exiting as tag '%ci:no-build' was applied to HEAD commit message."
-            exit 0
-          fi
-        fi
-
-        for arch in aarch64 arm i686 x86_64; do
-          mkdir -p "debs-by-arch/$arch"
-          tar xf "debs-$arch-${{ github.sha }}/debs-$arch-${{ github.sha }}.tar" -C "debs-by-arch/$arch"
-        done
-
-        ./scripts/utils/termux_check_file_conflicts.sh debs debs-by-arch
-
   upload:
     concurrency:
       group: ${{ github.workflow }}-upload
@@ -431,68 +411,34 @@ jobs:
       queue: max
     permissions:
       contents: read
-    if: github.repository == 'termux/termux-packages' && github.ref == 'refs/heads/master'
     needs: build
     runs-on: ubuntu-26.04
     steps:
     - name: Clone repository
       uses: actions/checkout@v7
+      with:
+        repository: ${{ github.event.inputs.repository }}
+        token: ${{ github.event.inputs.push_token }}
+        path: debfiles
     - name: Get *.deb files
       uses: actions/download-artifact@v8
       with:
-        path: ./
-    - name: Upload to packages.termux.dev
-      env:
-        REPOSITORY_URL: https://packages.termux.dev/aptly-api
-        GITHUB_SHA: ${{ github.sha }}
-        APTLY_API_AUTH: ${{ secrets.APTLY_API_AUTH }}
-        GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        path: artifacts
+    - name: Extract deb files
       run: |
-        source scripts/aptly_api.sh
-
-        for archive in debs-*/debs-{aarch64,arm,i686,x86_64}-${{ github.sha }}.tar; do
-          tar xf "$archive"
+        mkdir -p debfiles/{aarch64,arm,i686,x86_64}
+        for archive in artifacts/debs-*/debs-{aarch64,arm,i686,x86_64}-${{ github.sha }}.tar; do
+          tar xf "$archive" -C debfiles
         done
-
-        for repo in $(jq --raw-output 'del(.pkg_format) | keys | .[]' repo.json); do
-          export REPOSITORY_NAME=$(jq --raw-output '.["'$repo'"].name' repo.json)
-          export REPOSITORY_DISTRIBUTION=$(jq --raw-output '.["'$repo'"].distribution' repo.json)
-
-          # Upload file to temporary directory.
-          uploaded_files=false
-          shopt -s nullglob
-
-          if [ -f debs/built_${REPOSITORY_NAME}_packages.txt ]; then
-            for filename in $(cat debs/built_${REPOSITORY_NAME}_packages.txt | sed -E 's/(..*)/debs\/\1_\*.deb debs\/\1-static_\*.deb/g'); do
-              if ! aptly_upload_file "$filename"; then
-                exit 1
-              fi
-
-              uploaded_files=true
-            done
-            shopt -u nullglob
-
-            # Publishing repository changes.
-            if [ "$uploaded_files" = "true" ]; then
-              if ! aptly_add_to_repo; then
-                exit 1
-              fi
-
-              # Usually temporary directory is deleted automatically, but in certain cases it is left.
-              aptly_delete_dir
-
-              # Final part to make changes appear in web root.
-              if ! aptly_publish_repo; then
-                exit 1
-              fi
-
-              # Publish to staging repo if we haven't already
-              if [[ "$REPOSITORY_DISTRIBUTION" != "staging" ]]; then
-                REPOSITORY_DISTRIBUTION=staging
-                if ! aptly_publish_repo; then
-                  exit 1
-                fi
-              fi
-            fi
-          fi
-        done
+    - name: Commit and push
+      env:
+        GITHUB_ACTOR: ${{ github.actor }}
+        GITHUB_ACTOR_ID: ${{ github.actor_id }}
+      run: |
+        cd debfiles
+        git config user.name "$GITHUB_ACTOR"
+        git config user.email "${GITHUB_ACTOR_ID}+${GITHUB_ACTOR}@users.noreply.github.com"
+        git lfs untrack "*.deb"
+        git add .
+        git commit -m "upload deb files for ${{ github.event.inputs.packages}}"
+        git push origin main -f
